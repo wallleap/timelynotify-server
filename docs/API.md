@@ -722,78 +722,84 @@ wscat "ws://127.0.0.1:18080/my-device/stream?token=<clientToken>"
 
 ## MCP 接口
 
-暴露一个名为 `notify` 的 MCP 工具（Streamable HTTP，禁用 SSE 流以避免长连接）。详细参数与示例见 [MCP.md](MCP.md)。
+通过 Streamable HTTP 暴露 `notify` 与 `delete_notification` 两个 MCP 工具（禁用 SSE 流以避免长连接，POST 直接返回 JSON）。服务端会对工具声明的参数执行输入 schema 校验。完整客户端配置、原始生命周期示例和结果文案见 [MCP.md](MCP.md)。
 
 ### ALL /mcp
 
 通用 MCP 端点，`device_key` 必须作为工具参数传入。
 
-```sh
-curl -X POST "http://127.0.0.1:18080/mcp" \
-     -H 'Content-Type: application/json' \
-     -H 'Accept: application/json, text/event-stream' \
-     -d '{
-  "jsonrpc": "2.0",
-  "id": 1,
-  "method": "tools/call",
-  "params": {
-    "name": "notify",
-    "arguments": {
-      "device_key": "my-device",
-      "title": "MCP 推送",
-      "body": "来自 AI 代理的通知",
-      "sound": "minuet"
-    }
-  }
-}'
-```
-
 ### ALL /mcp/:device\_key
 
-设备专属 MCP 端点，`device_key` 从 URL 路径预填，工具参数中可省略。
+设备专属 MCP 端点，`device_key` 从 URL 路径预填，工具参数中可省略；即使传入也会被路径值覆盖。
 
-```sh
-curl -X POST "http://127.0.0.1:18080/mcp/my-device" \
-     -H 'Content-Type: application/json' \
-     -H 'Accept: application/json, text/event-stream' \
-     -d '{
-  "jsonrpc": "2.0",
-  "id": 1,
-  "method": "tools/call",
-  "params": {
-    "name": "notify",
-    "arguments": {
-      "title": "MCP 推送",
-      "body": "device_key 已从路径预填"
-    }
-  }
-}'
-```
+### 标准调用流程
 
-**notify 工具参数**
+MCP 客户端会自动执行生命周期。手工调试时不能直接发送 `tools/call`，必须先：
 
-| 参数          | 类型     | 必填                              | 说明                                            |
-| ----------- | ------ | ------------------------------- | --------------------------------------------- |
-| device\_key | string | `/mcp` 必填，`/mcp/:device_key` 不用 | 目标设备 key                                      |
-| title       | string | 否                               | 通知标题                                          |
-| subtitle    | string | 否                               | 通知副标题                                         |
-| body        | string | 否                               | 通知正文                                          |
-| markdown    | string | 否                               | 非空时优先于 `body`；iOS 由 Bark 客户端解析，鸿蒙系统通知与列表使用服务端生成的纯文本，详情使用原始 Markdown |
-| level       | enum   | 否                               | `critical`/`active`/`timeSensitive`/`passive` |
-| volume      | number | 否                               | critical 通知音量，0-10，默认 5                       |
-| badge       | number | 否                               | App 图标角标数                                     |
-| call        | string | 否                               | `1` 时铃声持续 30 秒                                |
-| sound       | string | 否                               | 铃声名（iOS 自动补 `.caf`，鸿蒙自动补 `.mp3`）               |
-| soundDuration | number | 否                             | 鸿蒙通知铃声时长（秒），1-60，需配合 `sound` 使用               |
-| icon        | string | 否                               | 图标 URL                                        |
-| image       | string | 否                               | 图片 URL                                        |
-| group       | string | 否                               | 通知分组                                          |
-| isArchive   | string | 否                               | `1` 或省略时归档；其它值不归档（加密鸿蒙通知仅暂存到同步完成） |
-| ttl         | number | 否                               | 归档消息存活秒数；服务端和 Harmony 本地历史均会过期清理 |
-| url         | string | 否                               | 点击跳转 URL                                      |
-| copy        | string | 否                               | 待复制文本                                         |
+1. 发送 `initialize`（`protocolVersion` 可为 `2025-11-25`），从响应头读取 `Mcp-Session-Id`；
+2. 携带该 session 头发送 `notifications/initialized`；
+3. 携带该 session 头调用 `tools/list` 发现工具；
+4. 携带该 session 头调用 `tools/call`。
 
-**响应**：标准 MCP `CallToolResult`，成功返回 `{"content":[{"type":"text","text":"Notification sent successfully"}]}`，失败返回 `{"isError":true,"content":[{"type":"text","text":"Failed to send notification: <err> (code <code>)"}]}`。
+所有请求都使用请求头 `Content-Type: application/json` 与 `Accept: application/json, text/event-stream`。开启 Basic Auth 时，每个请求还要携带 `Authorization: Basic <base64(user:password)>`。可直接替换运行的完整 curl 示例见 [MCP.md](MCP.md#raw-streamable-http-example)。
+
+### notify 工具参数
+
+发送通知。传入相同整数 `id` 会覆盖可见通知及服务端历史中的同 `extras.id` 记录，适合进度/状态类通知。
+
+| 参数            | 类型      | 必填                              | 说明                                            |
+| --------------- | --------- | ------------------------------- | --------------------------------------------- |
+| device\_key     | string    | `/mcp` 必填，`/mcp/:device_key` 不用 | 目标设备 key                                      |
+| title           | string    | 否                               | 通知标题                                          |
+| subtitle        | string    | 否                               | 通知副标题                                         |
+| body            | string    | 否                               | 通知正文                                          |
+| markdown        | string    | 否                               | 非空时优先于 `body`；iOS 由 Bark 客户端解析，鸿蒙系统通知与列表使用服务端生成的纯文本，详情使用原始 Markdown |
+| level           | enum      | 否                               | `critical`/`active`/`timeSensitive`/`passive`；鸿蒙 `passive` 只写历史供客户端同步 |
+| volume          | integer   | 否                               | critical 通知音量，0-10，默认 5                     |
+| badge           | integer   | 否                               | App 图标角标数                                     |
+| call            | string    | 否                               | `1` 时铃声持续 30 秒                                |
+| sound           | string    | 否                               | 铃声名（iOS 自动补 `.caf`，鸿蒙自动补 `.mp3`）               |
+| soundDuration   | integer   | 否                               | 鸿蒙通知铃声时长（秒），1-60，需配合 `sound` 使用               |
+| icon            | string    | 否                               | 图标 URL                                        |
+| image           | string    | 否                               | 图片 URL                                        |
+| group           | string    | 否                               | 通知分组                                          |
+| isArchive       | string    | 否                               | `1` 或省略时归档；`0` 不归档（加密鸿蒙通知仅暂存到同步完成） |
+| ttl             | integer   | 否                               | 归档消息存活秒数；服务端和 Harmony 本地历史均会过期清理 |
+| url             | string    | 否                               | 点击跳转 URL                                      |
+| copy            | string    | 否                               | 待复制文本                                         |
+| platform        | enum      | 否                               | `ios` 或 `harmony`；省略则扇出到该 key 绑定的所有平台 |
+| id              | string/integer | 否                          | 通知标识；相同 id 覆盖通知和历史。后续删除需使用数字 id，数字取值 0-2147483647 |
+| ciphertext      | string    | 否                               | 加密推送 Base64 密文                                 |
+| iv              | string    | 否                               | 加密 IV                                         |
+| action          | enum      | 否                               | `alert` 或 `none`；`url` 优先                     |
+| autoCopy        | string    | 否                               | `1` 时客户端同步后自动复制 copy/body                   |
+| foregroundShow  | integer   | 否                               | 鸿蒙前台展示：`1` 展示，`0` 不展示                     |
+| inboxContent    | string[]  | 否                               | 鸿蒙收件箱样式多行内容                                |
+| data            | string    | 否                               | 鸿蒙自定义数据载荷                                  |
+
+schema 会校验已声明参数的类型、枚举和范围（例如 `platform` 只能是 `ios`/`harmony`，`badge` 必须是整数）。未声明的额外字段仍按 HTTP 推送 API 的自定义字段透传，以保持兼容。
+
+### delete\_notification 工具参数
+
+删除之前用相同正整数 `id` 发出的通知。
+
+| 参数        | 类型    | 必填                              | 说明 |
+| ----------- | ------- | ------------------------------- | ---- |
+| device\_key | string  | `/mcp` 必填，`/mcp/:device_key` 不用 | 目标设备 key |
+| id          | integer | 是                               | 原推送携带的正整数 id |
+| platform    | enum    | 否                               | `ios` 或 `harmony`；省略则请求所有绑定平台删除 |
+
+删除会请求鸿蒙撤回相同 `notifyId`、向 iOS 发送 Bark 静默删除推送，并删除该 `device_key` 共享历史里 `extras.id` 相同的记录（同时写入删除同步流水）。历史清理不受 `platform` 收窄影响。title/body/sound 等发送字段不属于该工具。为兼容手工构造的旧调用，`notify` 仍可由底层推送链路接受未声明的 `delete` 标志，但新客户端应使用 `delete_notification`。
+
+### MCP 响应
+
+标准 MCP `CallToolResult`。失败返回 `{"isError":true,"content":[{"type":"text","text":"..."}]}`；schema 校验失败会在文本中指出具体参数路径。成功文本会区分实际结果，例如：
+
+- `Notification delivered: iOS delivered`
+- `Notification accepted: HarmonyOS stored for sync (passive); iOS delivered`
+- `Notification partially delivered: HarmonyOS failed; iOS delivered`
+- `Notification deletion accepted: HarmonyOS revocation accepted; iOS deletion signal sent`
+- 部分平台删除失败时使用 `Notification deletion partially accepted: ...`
 
 ***
 
