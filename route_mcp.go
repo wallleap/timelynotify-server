@@ -11,6 +11,7 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/mritd/logger"
 	"github.com/wallleap/timelynotify-server/internal/logging"
+	"github.com/wallleap/timelynotify-server/internal/mcpnotify"
 )
 
 type contextKey string
@@ -48,18 +49,12 @@ func init() {
 func setupGenericMCPServer() *server.StreamableHTTPServer {
 	s := server.NewMCPServer("TimelyNotify MCP Server", version,
 		server.WithToolCapabilities(true),
+		server.WithInputSchemaValidation(),
 		server.WithRecovery(),
 	)
 
-	opts := getCommonToolOpts()
-	opts = append(opts,
-		mcp.WithString("device_key",
-			mcp.Required(),
-			mcp.Description("Device Key"),
-		),
-	)
-
-	s.AddTool(mcp.NewTool("notify", opts...), notifyHandler)
+	s.AddTool(mcp.NewTool("notify", mcpnotify.NotifyToolOptions(true)...), notifyHandler)
+	s.AddTool(mcp.NewTool("delete_notification", mcpnotify.DeleteNotificationToolOptions(true)...), deleteNotificationHandler)
 	return server.NewStreamableHTTPServer(s,
 		// Disable SSE streaming to avoid long-lived server->client connections on this deployment path.
 		server.WithDisableStreaming(true),
@@ -69,10 +64,12 @@ func setupGenericMCPServer() *server.StreamableHTTPServer {
 func setupSpecificMCPServer() *server.StreamableHTTPServer {
 	s := server.NewMCPServer("TimelyNotify MCP Server (Specific)", version,
 		server.WithToolCapabilities(true),
+		server.WithInputSchemaValidation(),
 		server.WithRecovery(),
 	)
 
-	s.AddTool(mcp.NewTool("notify", getCommonToolOpts()...), notifyHandler)
+	s.AddTool(mcp.NewTool("notify", mcpnotify.NotifyToolOptions(false)...), notifyHandler)
+	s.AddTool(mcp.NewTool("delete_notification", mcpnotify.DeleteNotificationToolOptions(false)...), deleteNotificationHandler)
 	return server.NewStreamableHTTPServer(s,
 		// Disable SSE streaming to avoid long-lived server->client connections on this deployment path.
 		server.WithDisableStreaming(true),
@@ -86,6 +83,80 @@ func notifyHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallT
 		return mcp.NewToolResultError("Invalid arguments format"), nil
 	}
 
+	deviceKey, errResult := mcpDeviceKey(ctx, args)
+	if errResult != nil {
+		return errResult, nil
+	}
+	if err := validateMCPPlatform(args); err != nil {
+		logger.Warnf("[MCP] invalid platform: device_key=%s err=%v", logging.MaskMiddle(deviceKey), err)
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+
+	// Extract rid from context (injected by the fiber adaptor wrapper).
+	// May be empty when called outside an HTTP request path (tests).
+	rid, _ := ctx.Value(ridCtxKey).(string)
+
+	args["device_key"] = deviceKey
+	logger.Infof("[MCP] rid=%s notify: device_key=%s", rid, logging.MaskMiddle(deviceKey))
+
+	code, outcome, err := pushWithOutcome(rid, args)
+	if err != nil {
+		logger.Errorf("[MCP] rid=%s notify failed: device_key=%s code=%d err=%v",
+			rid, logging.MaskMiddle(deviceKey), code, err)
+		return mcp.NewToolResultError(fmt.Sprintf("Failed to send notification: %v (code %d)", err, code)), nil
+	}
+
+	logger.Infof("[MCP] rid=%s notify success: device_key=%s code=%d",
+		rid, logging.MaskMiddle(deviceKey), code)
+	if isTruthyFlag(args["delete"]) {
+		// `delete` remains accepted on notify for backward compatibility with
+		// manually constructed calls, even though tool discovery now exposes
+		// the safer delete_notification tool instead.
+		return mcp.NewToolResultText(mcpnotify.FormatDeleteOutcome(outcome)), nil
+	}
+	return mcp.NewToolResultText(mcpnotify.FormatNotifyOutcome(outcome)), nil
+}
+
+func deleteNotificationHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	args, ok := request.Params.Arguments.(map[string]any)
+	if !ok {
+		logger.Warnf("[MCP] invalid delete arguments format")
+		return mcp.NewToolResultError("Invalid arguments format"), nil
+	}
+
+	deviceKey, errResult := mcpDeviceKey(ctx, args)
+	if errResult != nil {
+		return errResult, nil
+	}
+	if err := validateMCPPlatform(args); err != nil {
+		logger.Warnf("[MCP] invalid delete platform: device_key=%s err=%v", logging.MaskMiddle(deviceKey), err)
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+
+	rid, _ := ctx.Value(ridCtxKey).(string)
+	pushArgs := map[string]any{
+		"device_key": deviceKey,
+		"delete":     true,
+		"id":         args["id"],
+	}
+	if platform, _ := args["platform"].(string); platform != "" {
+		pushArgs["platform"] = platform
+	}
+
+	logger.Infof("[MCP] rid=%s delete_notification: device_key=%s", rid, logging.MaskMiddle(deviceKey))
+	code, outcome, err := pushWithOutcome(rid, pushArgs)
+	if err != nil {
+		logger.Errorf("[MCP] rid=%s delete_notification failed: device_key=%s code=%d err=%v",
+			rid, logging.MaskMiddle(deviceKey), code, err)
+		return mcp.NewToolResultError(fmt.Sprintf("Failed to delete notification: %v (code %d)", err, code)), nil
+	}
+
+	logger.Infof("[MCP] rid=%s delete_notification success: device_key=%s code=%d",
+		rid, logging.MaskMiddle(deviceKey), code)
+	return mcp.NewToolResultText(mcpnotify.FormatDeleteOutcome(outcome)), nil
+}
+
+func mcpDeviceKey(ctx context.Context, args map[string]any) (string, *mcp.CallToolResult) {
 	var deviceKey string
 	if val, ok := args["device_key"]; ok {
 		if tmpDeviceKey, ok := val.(string); ok {
@@ -99,59 +170,20 @@ func notifyHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallT
 	}
 	if len(deviceKey) == 0 {
 		logger.Warnf("[MCP] device_key is required")
-		return mcp.NewToolResultError("device_key is required"), nil
+		return "", mcp.NewToolResultError("device_key is required")
 	}
-
-	// Extract rid from context (injected by the fiber adaptor wrapper).
-	// May be empty when called outside an HTTP request path (tests).
-	rid, _ := ctx.Value(ridCtxKey).(string)
-
-	args["device_key"] = deviceKey
-	logger.Infof("[MCP] rid=%s notify: device_key=%s", rid, logging.MaskMiddle(deviceKey))
-
-	code, err := push(rid, args)
-	if err != nil {
-		logger.Errorf("[MCP] rid=%s notify failed: device_key=%s code=%d err=%v",
-			rid, logging.MaskMiddle(deviceKey), code, err)
-		return mcp.NewToolResultError(fmt.Sprintf("Failed to send notification: %v (code %d)", err, code)), nil
-	}
-
-	logger.Infof("[MCP] rid=%s notify success: device_key=%s code=%d",
-		rid, logging.MaskMiddle(deviceKey), code)
-	return mcp.NewToolResultText("Notification sent successfully"), nil
+	return deviceKey, nil
 }
 
-func getCommonToolOpts() []mcp.ToolOption {
-	return []mcp.ToolOption{
-		mcp.WithDescription("Send a notification to a device via TimelyNotify"),
-		mcp.WithString("title", mcp.Description("Notification title")),
-		mcp.WithString("subtitle", mcp.Description("Notification subtitle")),
-		mcp.WithString("body", mcp.Description("Notification content")),
-		mcp.WithString("markdown", mcp.Description("Basic Markdown notification content. Overrides body.")),
-		mcp.WithString("level",
-			mcp.Description("Notification level"),
-			mcp.Enum("critical", "active", "timeSensitive", "passive"),
-		),
-		mcp.WithNumber("volume",
-			mcp.Description("Alert volume for important notification"),
-			mcp.DefaultNumber(5),
-			mcp.Max(10),
-			mcp.Min(0),
-		),
-		mcp.WithNumber("badge", mcp.Description("Badge number")),
-		mcp.WithString("call", mcp.Description("Set to '1' to repeat the notification ringtone")),
-		mcp.WithString("sound", mcp.Description("Notification sound")),
-		mcp.WithNumber("soundDuration",
-			mcp.Description("Notification ringtone duration in seconds (1-60), HarmonyOS only, requires sound"),
-			mcp.Min(1),
-			mcp.Max(60),
-		),
-		mcp.WithString("icon", mcp.Description("Notification icon URL")),
-		mcp.WithString("image", mcp.Description("Notification image URL")),
-		mcp.WithString("group", mcp.Description("Notification group")),
-		mcp.WithString("isArchive", mcp.Description("Set to '1' to save the notification or any other value to skip saving")),
-		mcp.WithNumber("ttl", mcp.Description("Time to live in seconds for archived messages; expired items are automatically deleted")),
-		mcp.WithString("url", mcp.Description("Click action URL")),
-		mcp.WithString("copy", mcp.Description("Text to copy on copy action")),
+func validateMCPPlatform(args map[string]any) error {
+	value, ok := args["platform"]
+	if !ok {
+		return nil
 	}
+	platform, err := mcpnotify.ValidatePlatform(value)
+	if err != nil {
+		return err
+	}
+	args["platform"] = platform
+	return nil
 }
