@@ -19,6 +19,7 @@ import (
 	"github.com/wallleap/timelynotify-server/internal/logging"
 	"github.com/wallleap/timelynotify-server/internal/markdowntext"
 	"github.com/wallleap/timelynotify-server/internal/pushpolicy"
+	"github.com/wallleap/timelynotify-server/internal/pushresult"
 
 	"github.com/gofiber/fiber/v2"
 )
@@ -458,6 +459,15 @@ func toInboxStrings(v interface{}) []string {
 // rid is the request trace id threaded through every business log so a
 // multi-platform fan-out can be correlated back to one HTTP request.
 func push(rid string, params map[string]interface{}) (int, error) {
+	code, _, err := pushWithOutcome(rid, params)
+	return code, err
+}
+
+// pushWithOutcome is the shared delivery core used by HTTP and MCP. It keeps
+// the HTTP response contract unchanged while exposing per-platform outcomes
+// to callers that can display them accurately.
+func pushWithOutcome(rid string, params map[string]interface{}) (int, *pushresult.Outcome, error) {
+	outcome := &pushresult.Outcome{}
 	msg := apns.PushMessage{
 		Body:      "",
 		Sound:     "1107",
@@ -618,7 +628,7 @@ func push(rid string, params map[string]interface{}) (int, error) {
 	}
 	if msg.DeviceKey == "" {
 		logger.Errorf("[Push] rid=%s device key is empty", rid)
-		return 400, fmt.Errorf("device key is empty")
+		return 400, outcome, fmt.Errorf("device key is empty")
 	}
 
 	// Bark-compatible `delete` withdrawal: a truthy flag reroutes the whole
@@ -629,7 +639,7 @@ func push(rid string, params map[string]interface{}) (int, error) {
 	// parameter is ignored by design and nothing is published to the
 	// monitoring stream since no notification is delivered.
 	if msg.IsDelete() {
-		return pushDelete(rid, &msg)
+		return pushDeleteWithOutcome(rid, &msg)
 	}
 
 	if msg.IsEmptyAlert() {
@@ -644,10 +654,10 @@ func push(rid string, params map[string]interface{}) (int, error) {
 		// 404 instead of the noisy 400 client-error path.
 		if _, probe := wellKnownProbeKeys[msg.DeviceKey]; probe {
 			logger.Infof("[Push] rid=%s probe path rejected: device_key=%s", rid, maskedKey)
-			return 404, fmt.Errorf("device not found")
+			return 404, outcome, fmt.Errorf("device not found")
 		}
 		logger.Errorf("[Push] rid=%s device not found: device_key=%s err=%v", rid, maskedKey, err)
-		return 400, fmt.Errorf("failed to get device info: %v", err)
+		return 400, outcome, fmt.Errorf("failed to get device info: %v", err)
 	}
 
 	// Explicit `platform` param narrows delivery to one platform; without it
@@ -669,7 +679,7 @@ func push(rid string, params map[string]interface{}) (int, error) {
 	}
 	if len(targets) == 0 {
 		logger.Warnf("[Push] rid=%s no valid target: device_key=%s explicit=%s", rid, maskedKey, explicitPlatform)
-		return 400, fmt.Errorf("no valid device token for key %s", msg.DeviceKey)
+		return 400, outcome, fmt.Errorf("no valid device token for key %s", msg.DeviceKey)
 	}
 	if explicitPlatform != "" {
 		logger.Infof("[Push] rid=%s platform override: device_key=%s explicit=%s targets=%d",
@@ -711,7 +721,17 @@ func push(rid string, params map[string]interface{}) (int, error) {
 	}
 
 	if len(targets) == 1 {
-		return deliver(targets[0])
+		code, err := deliver(targets[0])
+		if err != nil {
+			outcome.Add(targets[0].Platform, pushresult.StatusFailed)
+			return code, outcome, err
+		}
+		if targets[0].Platform == "harmony" && harmonyPassive {
+			outcome.Add(targets[0].Platform, pushresult.StatusStored)
+		} else {
+			outcome.Add(targets[0].Platform, pushresult.StatusSucceeded)
+		}
+		return code, outcome, nil
 	}
 
 	logger.Infof("[Push] rid=%s multi-platform fan-out: device_key=%s targets=%d", rid, maskedKey, len(targets))
@@ -731,21 +751,27 @@ func push(rid string, params map[string]interface{}) (int, error) {
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
+				outcome.Add(di.Platform, pushresult.StatusFailed)
 				lastCode = code
 				lastErr = err
 			} else {
+				if di.Platform == "harmony" && harmonyPassive {
+					outcome.Add(di.Platform, pushresult.StatusStored)
+				} else {
+					outcome.Add(di.Platform, pushresult.StatusSucceeded)
+				}
 				successCount++
 			}
 		}(di)
 	}
 	wg.Wait()
 	if successCount > 0 {
-		return 200, nil
+		return 200, outcome, nil
 	}
 	if lastErr != nil {
-		return lastCode, lastErr
+		return lastCode, outcome, lastErr
 	}
-	return 500, fmt.Errorf("all pushes failed for key %s", msg.DeviceKey)
+	return 500, outcome, fmt.Errorf("all pushes failed for key %s", msg.DeviceKey)
 }
 
 // pushToDevice dispatches a single push to the platform-specific channel.
@@ -997,23 +1023,31 @@ func pushToHarmony(rid string, deviceInfo *database.DeviceInfo, msg *apns.PushMe
 // ?deletedSince= page. An explicit `platform` narrows the target set; a key
 // with no remaining target at all is rejected with 400.
 func pushDelete(rid string, msg *apns.PushMessage) (int, error) {
+	code, _, err := pushDeleteWithOutcome(rid, msg)
+	return code, err
+}
+
+// pushDeleteWithOutcome implements deletion while retaining per-platform
+// outcomes for MCP callers. pushDelete preserves the HTTP-facing signature.
+func pushDeleteWithOutcome(rid string, msg *apns.PushMessage) (int, *pushresult.Outcome, error) {
+	outcome := &pushresult.Outcome{}
 	maskedKey := logging.MaskMiddle(msg.DeviceKey)
 
 	devices, err := db.DevicesByKey(msg.DeviceKey)
 	if err != nil {
 		if _, probe := wellKnownProbeKeys[msg.DeviceKey]; probe {
 			logger.Infof("[Push] rid=%s delete probe path rejected: device_key=%s", rid, maskedKey)
-			return 404, fmt.Errorf("device not found")
+			return 404, outcome, fmt.Errorf("device not found")
 		}
 		logger.Errorf("[Push] rid=%s delete device not found: device_key=%s err=%v", rid, maskedKey, err)
-		return 400, fmt.Errorf("failed to get device info: %v", err)
+		return 400, outcome, fmt.Errorf("failed to get device info: %v", err)
 	}
 
 	// The Bark app and the Huawei revoke API both need the positive numeric
 	// id carried by the original push to locate the notification.
 	if notifyId, err := toInt(msg.Id); err != nil || notifyId <= 0 {
 		logger.Warnf("[Push] rid=%s delete requires a numeric positive id: device_key=%s id=%q", rid, maskedKey, msg.Id)
-		return 400, fmt.Errorf("delete requires a numeric positive id")
+		return 400, outcome, fmt.Errorf("delete requires a numeric positive id")
 	}
 
 	explicitPlatform, _ := msg.ExtParams["_platform"].(string)
@@ -1035,7 +1069,7 @@ func pushDelete(rid string, msg *apns.PushMessage) (int, error) {
 	}
 	if len(harmonyTokens) == 0 && len(iosTargets) == 0 {
 		logger.Warnf("[Push] rid=%s delete no target: device_key=%s explicit=%s", rid, maskedKey, explicitPlatform)
-		return 400, fmt.Errorf("no valid device token for key %s", msg.DeviceKey)
+		return 400, outcome, fmt.Errorf("no valid device token for key %s", msg.DeviceKey)
 	}
 
 	// Withdraw on every available channel; succeed if any one succeeds and
@@ -1046,8 +1080,10 @@ func pushDelete(rid string, msg *apns.PushMessage) (int, error) {
 	if len(harmonyTokens) > 0 {
 		code, err := revokeHarmonyTokens(rid, msg, harmonyTokens)
 		if err != nil {
+			outcome.Add("harmony", pushresult.StatusFailed)
 			lastCode, lastErr = code, err
 		} else {
+			outcome.Add("harmony", pushresult.StatusSucceeded)
 			successCount++
 		}
 	}
@@ -1058,8 +1094,10 @@ func pushDelete(rid string, msg *apns.PushMessage) (int, error) {
 		m.DeviceToken = di.Token
 		code, err := pushToAPNs(rid, di, &m)
 		if err != nil {
+			outcome.Add("ios", pushresult.StatusFailed)
 			lastCode, lastErr = code, err
 		} else {
+			outcome.Add("ios", pushresult.StatusSucceeded)
 			successCount++
 		}
 	}
@@ -1083,12 +1121,12 @@ func pushDelete(rid string, msg *apns.PushMessage) (int, error) {
 	if successCount > 0 {
 		logger.Infof("[Push] rid=%s delete ok: device_key=%s harmonyTargets=%d iosTargets=%d",
 			rid, maskedKey, len(harmonyTokens), len(iosTargets))
-		return 200, nil
+		return 200, outcome, nil
 	}
 	if lastErr != nil {
-		return lastCode, lastErr
+		return lastCode, outcome, lastErr
 	}
-	return 500, fmt.Errorf("all deletes failed for key %s", msg.DeviceKey)
+	return 500, outcome, fmt.Errorf("all deletes failed for key %s", msg.DeviceKey)
 }
 
 // revokeHarmonyTokens withdraws previously delivered HarmonyOS notifications
