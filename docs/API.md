@@ -348,7 +348,7 @@ V2 请求体 / V1 query+form 共用的推送字段（小写键名），按 Bark 
 
 - 缺省或 `isArchive=1`：标题为 `[订阅] 加密通知`，正文为 `请打开及时通知查看加密内容`；
 - 显式关闭归档：标题为 `[订阅] 加密即时通知`，正文为 `请打开及时通知解密并查看，此通知不会保存到历史记录`；
-- 通知中不携带 `ciphertext`、`iv`、原始标题、正文、图标、内容图、链接或 inbox 内容；
+- 通知栏展示的标题/正文为安全占位文案，不含原始标题、正文、图标、内容图、链接或 inbox 内容；`ciphertext` 与 `iv` 随点击透传数据（clickAction data）下发——密文本身不可读、Key 只在设备本地——客户端点击后无需网络同步即可本地解密渲染详情；密文过大超出 4096 字节推送体积预算（不含 token，与通知正文共享）时自动整体省略，退化为同步后解密；
 - 铃声、角标、前台展示设置和 `notifyId` 仍然生效；未显式传 `foregroundShow` 时默认 `0`，显式传值优先；
 - `ciphertext` 与 `iv` 保存在监控消息历史中，用户打开客户端后拉取并在本地解密；
 - 服务端不持有加密 Key、不解析密文、不解密消息。
@@ -409,7 +409,7 @@ curl "http://127.0.0.1:18080/<your key>?delete=1&id=12345"
 
 推送鸿蒙设备与 iOS 使用完全相同的 API。
 
-> **Harmony `level` 映射**：`active` 或省略时发送普通华为 V3 通知；`passive` 仅保存到服务端历史，不调用华为 V3，客户端下次同步后才能看到（不会即时提醒）；`timeSensitive` 和 `critical` 暂按 `active` 发送，不具备时效性/重要警告特权。V3 的 `clickAction` 统一使用 `actionType=0` 打开应用，并在 `data` 中传 `tn_action`、历史数据库实例 ID 和消息 ID；App 根据 `action` 决定是否打开详情。加密通知只额外明传定位信息及用户显式提供的 `url`，不明传正文、密文或 Key。后续获得特殊通知权益时可再调整级别实现。
+> **Harmony `level` 映射**：`active` 或省略时发送普通华为 V3 通知；`passive` 仅保存到服务端历史，不调用华为 V3，客户端下次同步后才能看到（不会即时提醒）；`timeSensitive` 和 `critical` 暂按 `active` 发送，不具备时效性/重要警告特权。V3 的 `clickAction` 统一使用 `actionType=0` 打开应用，并在 `data` 中传 `tn_action`、历史数据库实例 ID 和消息 ID；App 根据 `action` 决定是否打开详情。为让点击详情即时渲染，`data` 附带内容快照：明文通知为标题/正文（markdown 优先，键 `tn_title`/`tn_body`/`tn_md`），加密通知为 `ciphertext`/`iv`（键 `tn_ct`/`tn_iv`，密文本身不可读，Key 只在设备本地）。华为下行消息体（不含 token）上限 4096 字节，快照与通知正文共享预算，超出时明文截断、密文整体省略，客户端退化为本地查库/同步后展示。加密通知额外明传定位信息及用户显式提供的 `url`。后续获得特殊通知权益时可再调整级别实现。
 >
 > 华为 V3 场景化消息：`category` 默认 `SUBSCRIPTION`（需在 AGC 申请「通知消息自分类权益」并通过审核，否则降级 `MARKETING` 受每设备每日 2/5 条频控且自定义铃声失效）；普通通知的 `foregroundShow` 默认 `true`，加密通知默认 `false`，显式传值优先；`pushOptions.ttl` 默认 86400。
 

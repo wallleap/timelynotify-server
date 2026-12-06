@@ -3,6 +3,7 @@ package harmony
 import (
 	"encoding/json"
 	"net/http"
+	"io"
 	"net/http/httptest"
 	"reflect"
 	"strings"
@@ -1498,4 +1499,225 @@ func TestClient_Send_NotifyIdWithInbox(t *testing.T) {
 	if style, ok := notify["style"].(float64); !ok || int(style) != 3 {
 		t.Errorf("expected style=3 with inboxContent, got %v", notify["style"])
 	}
+}
+
+// TestMergeClickSnapshot verifies plaintext and encrypted snapshot merging
+// plus reserved tn_* key hygiene on untrusted custom data.
+func TestMergeClickSnapshot(t *testing.T) {
+	t.Run("plaintext snapshot", func(t *testing.T) {
+		got := MergeClickSnapshot(`{"custom":"keep"}`, &ClickSnapshot{
+			Title: "标题", Body: "正文内容",
+		})
+		var values map[string]interface{}
+		if err := json.Unmarshal([]byte(got), &values); err != nil {
+			t.Fatalf("unmarshal merged data: %v", err)
+		}
+		if values["custom"] != "keep" {
+			t.Errorf("custom key lost: %v", values)
+		}
+		if values["tn_title"] != "标题" || values["tn_body"] != "正文内容" {
+			t.Errorf("snapshot keys missing: %v", values)
+		}
+		if _, ok := values["tn_md"]; ok {
+			t.Errorf("tn_md must be absent for plain text body: %v", values)
+		}
+	})
+
+	t.Run("markdown body flagged", func(t *testing.T) {
+		got := MergeClickSnapshot("", &ClickSnapshot{Title: "t", Body: "# md", Markdown: true})
+		var values map[string]interface{}
+		if err := json.Unmarshal([]byte(got), &values); err != nil {
+			t.Fatalf("unmarshal merged data: %v", err)
+		}
+		if values["tn_md"] != "1" {
+			t.Errorf("expected tn_md='1', got %v", values["tn_md"])
+		}
+	})
+
+	t.Run("encrypted snapshot", func(t *testing.T) {
+		got := MergeClickSnapshot("", &ClickSnapshot{Ciphertext: "Y2lwaGVy", IV: "123456789012"})
+		var values map[string]interface{}
+		if err := json.Unmarshal([]byte(got), &values); err != nil {
+			t.Fatalf("unmarshal merged data: %v", err)
+		}
+		if values["tn_ct"] != "Y2lwaGVy" || values["tn_iv"] != "123456789012" {
+			t.Errorf("encrypted snapshot keys missing: %v", values)
+		}
+		if _, ok := values["tn_title"]; ok {
+			t.Errorf("encrypted snapshot must not carry plaintext title: %v", values)
+		}
+	})
+
+	t.Run("reserved keys stripped from custom data", func(t *testing.T) {
+		got := MergeClickSnapshot(`{"tn_title":"forged","tn_ct":"forged","tn_iv":"x","tn_body":"y","tn_md":"1","ok":1}`,
+			&ClickSnapshot{Title: "real", Body: "realbody"})
+		var values map[string]interface{}
+		if err := json.Unmarshal([]byte(got), &values); err != nil {
+			t.Fatalf("unmarshal merged data: %v", err)
+		}
+		if values["tn_title"] != "real" || values["tn_body"] != "realbody" {
+			t.Errorf("forged keys not overridden: %v", values)
+		}
+		if _, ok := values["tn_ct"]; ok {
+			t.Errorf("forged tn_ct must be stripped: %v", values)
+		}
+	})
+
+	t.Run("nil snapshot strips forged keys", func(t *testing.T) {
+		got := MergeClickSnapshot(`{"tn_ct":"forged","ok":1}`, nil)
+		var values map[string]interface{}
+		if err := json.Unmarshal([]byte(got), &values); err != nil {
+			t.Fatalf("unmarshal merged data: %v", err)
+		}
+		if _, ok := values["tn_ct"]; ok {
+			t.Errorf("forged tn_ct must be stripped even without snapshot: %v", values)
+		}
+		if values["ok"] != float64(1) {
+			t.Errorf("custom key lost: %v", values)
+		}
+	})
+}
+
+// captureSendServer returns a test server capturing the marshaled send body.
+func captureSendServer(captured *[]byte) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		buf, _ := io.ReadAll(r.Body)
+		*captured = buf
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{}`))
+	}))
+}
+
+func snapshotTestClient(server *httptest.Server) *Client {
+	ts, _ := NewTokenSource()
+	client := NewClientWithURL(ts, server.URL)
+	client.httpCli = &http.Client{Transport: &rewriteTransport{target: server.URL}}
+	return client
+}
+
+func clickDataKeys(t *testing.T, body []byte) map[string]interface{} {
+	t.Helper()
+	var payload map[string]interface{}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("unmarshal send body: %v", err)
+	}
+	notify := payload["payload"].(map[string]interface{})["notification"].(map[string]interface{})
+	clickAction := notify["clickAction"].(map[string]interface{})
+	data, _ := clickAction["data"].(map[string]interface{})
+	return data
+}
+
+// TestClient_Send_SnapshotBudget verifies the 4KB payload budget: small
+// snapshots pass through untouched, oversized plaintext snapshots are
+// truncated to fit, and hopeless snapshots are dropped entirely while the
+// rest of the data object survives.
+func TestClient_Send_SnapshotBudget(t *testing.T) {
+	t.Run("small snapshot untouched", func(t *testing.T) {
+		var captured []byte
+		server := captureSendServer(&captured)
+		defer server.Close()
+		client := snapshotTestClient(server)
+
+		data := MergeClickSnapshot("", &ClickSnapshot{Title: "t", Body: "short body"})
+		_, _, err := client.Send([]string{"t1"}, "title", "body", data, "", 0, nil, "", 0, 1, nil, 0)
+		if err != nil {
+			t.Fatalf("Send failed: %v", err)
+		}
+		got := clickDataKeys(t, captured)
+		if got["tn_body"] != "short body" {
+			t.Errorf("small snapshot must survive untouched, got %v", got["tn_body"])
+		}
+	})
+
+	t.Run("oversize plaintext body truncated to fit", func(t *testing.T) {
+		var captured []byte
+		server := captureSendServer(&captured)
+		defer server.Close()
+		client := snapshotTestClient(server)
+
+		// Notification body already consumes ~3KB; duplicating it as a
+		// snapshot must be truncated so the total payload stays within 4KB.
+		bigBody := strings.Repeat("a", 3000)
+		data := MergeClickSnapshot("", &ClickSnapshot{Title: "t", Body: bigBody})
+		_, _, err := client.Send([]string{"t1"}, "title", bigBody, data, "", 0, nil, "", 0, 1, nil, 0)
+		if err != nil {
+			t.Fatalf("Send failed: %v", err)
+		}
+		if len(captured) > 4096+1024 {
+			// token excluded from the 4KB; allow generous slack for the token itself
+			t.Errorf("payload still oversized: %d bytes", len(captured))
+		}
+		got := clickDataKeys(t, captured)
+		body, ok := got["tn_body"].(string)
+		if !ok {
+			t.Fatalf("tn_body should survive truncated, got keys %v", got)
+		}
+		if len(body) >= len(bigBody) {
+			t.Errorf("tn_body was not truncated: %d bytes", len(body))
+		}
+		if len(body) < 64 {
+			t.Errorf("tn_body over-truncated below usefulness: %d bytes", len(body))
+		}
+	})
+
+	t.Run("hopeless plaintext snapshot dropped but custom data kept", func(t *testing.T) {
+		var captured []byte
+		server := captureSendServer(&captured)
+		defer server.Close()
+		client := snapshotTestClient(server)
+
+		// Notification body alone nearly fills the budget; no room for any
+		// useful snapshot copy.
+		bigBody := strings.Repeat("b", 3800)
+		data := MergeClickSnapshot(`{"custom":"keep"}`, &ClickSnapshot{Title: "t", Body: bigBody})
+		_, _, err := client.Send([]string{"t1"}, "title", bigBody, data, "", 0, nil, "", 0, 1, nil, 0)
+		if err != nil {
+			t.Fatalf("Send failed: %v", err)
+		}
+		got := clickDataKeys(t, captured)
+		if _, ok := got["tn_body"]; ok {
+			t.Errorf("unsplittable snapshot must be dropped, got tn_body len %d", len(got["tn_body"].(string)))
+		}
+		if got["custom"] != "keep" {
+			t.Errorf("custom data must survive snapshot trimming: %v", got)
+		}
+	})
+
+	t.Run("oversize ciphertext dropped all-or-nothing", func(t *testing.T) {
+		var captured []byte
+		server := captureSendServer(&captured)
+		defer server.Close()
+		client := snapshotTestClient(server)
+
+		bigCt := strings.Repeat("Y2l", 1500) // ~4.5KB ciphertext, never fits alongside anything
+		data := MergeClickSnapshot("", &ClickSnapshot{Ciphertext: bigCt, IV: "123456789012"})
+		_, _, err := client.Send([]string{"t1"}, "title", "body", data, "", 0, nil, "", 0, 1, nil, 0)
+		if err != nil {
+			t.Fatalf("Send failed: %v", err)
+		}
+		got := clickDataKeys(t, captured)
+		if _, ok := got["tn_ct"]; ok {
+			t.Errorf("oversize ciphertext must be dropped, not truncated")
+		}
+		if _, ok := got["tn_iv"]; ok {
+			t.Errorf("iv must be dropped together with ciphertext")
+		}
+	})
+
+	t.Run("fitting ciphertext survives whole", func(t *testing.T) {
+		var captured []byte
+		server := captureSendServer(&captured)
+		defer server.Close()
+		client := snapshotTestClient(server)
+
+		data := MergeClickSnapshot("", &ClickSnapshot{Ciphertext: "Y2lwaGVydGV4dA", IV: "123456789012"})
+		_, _, err := client.Send([]string{"t1"}, "title", "body", data, "", 0, nil, "", 0, 1, nil, 0)
+		if err != nil {
+			t.Fatalf("Send failed: %v", err)
+		}
+		got := clickDataKeys(t, captured)
+		if got["tn_ct"] != "Y2lwaGVydGV4dA" || got["tn_iv"] != "123456789012" {
+			t.Errorf("fitting ciphertext snapshot must survive whole: %v", got)
+		}
+	})
 }

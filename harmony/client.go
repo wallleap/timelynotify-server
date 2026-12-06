@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // sendAPIURL is the Huawei Push Kit downlink message sending endpoint.
@@ -275,6 +276,7 @@ func (c *Client) Send(targetTokens []string, title, body, data, icon string, act
 		},
 	}
 
+	enforceSnapshotBudget(msg)
 	return c.sendWithRetry(msg)
 }
 
@@ -545,4 +547,169 @@ func (c *Client) postOnce(apiURL string, payload []byte) (httpStatus int, hmsCod
 type hmsResponse struct {
 	Code    json.Number `json:"code"`
 	Message string      `json:"msg"`
+}
+
+// ClickSnapshot carries a content preview inside clickAction data so the
+// client can render the detail view instantly on notification click, before
+// any local-database lookup or network sync completes. Exactly one flavor is
+// used per message: plaintext (Title/Body, Markdown flagging the body format)
+// for ordinary pushes, or the opaque Ciphertext/IV pair for end-to-end
+// encrypted pushes — the ciphertext is safe to expose because client-side
+// keys never leave the device, and it lets the app decrypt locally without
+// a network round trip.
+type ClickSnapshot struct {
+	Title      string
+	Body       string
+	Markdown   bool
+	Ciphertext string
+	IV         string
+}
+
+// Reserved snapshot keys inside clickAction data. They are always stripped
+// from untrusted custom data first so a sender cannot forge routing or
+// snapshot metadata (consistent with MergeNoticeClickTarget's tn_* hygiene).
+var snapshotKeys = []string{"tn_title", "tn_body", "tn_md", "tn_ct", "tn_iv"}
+
+// MergeClickSnapshot merges a content snapshot into the clickAction data
+// JSON. Reserved tn_* snapshot keys in existing custom data are always
+// dropped, even when snapshot is nil, so forged previews never reach the
+// client. A nil or empty snapshot leaves only the hygiene cleanup.
+func MergeClickSnapshot(data string, snapshot *ClickSnapshot) string {
+	values := make(map[string]interface{})
+	if data != "" {
+		values = parseDataField(data)
+	}
+	for _, key := range snapshotKeys {
+		delete(values, key)
+	}
+	if snapshot != nil {
+		if snapshot.Ciphertext != "" {
+			values["tn_ct"] = snapshot.Ciphertext
+			if snapshot.IV != "" {
+				values["tn_iv"] = snapshot.IV
+			}
+		} else if snapshot.Title != "" || snapshot.Body != "" {
+			if snapshot.Title != "" {
+				values["tn_title"] = snapshot.Title
+			}
+			if snapshot.Body != "" {
+				values["tn_body"] = snapshot.Body
+				if snapshot.Markdown {
+					values["tn_md"] = "1"
+				}
+			}
+		}
+	}
+	encoded, err := json.Marshal(values)
+	if err != nil {
+		return data
+	}
+	return string(encoded)
+}
+
+// pushPayloadBudget is Huawei's documented upper bound for one downlink
+// message body, push tokens excluded. Everything else — notification title,
+// body, inbox lines, image URL and clickAction data — shares this budget,
+// so a duplicated snapshot copy must yield when space runs out.
+const pushPayloadBudget = 4096
+
+// envelopeReserve covers the target/payload/pushOptions JSON scaffolding
+// that payloadSize does not measure (tokens themselves are excluded per
+// Huawei's documentation but the structural keys are not free).
+const envelopeReserve = 128
+
+// minSnapshotBody is the smallest plaintext preview worth keeping; anything
+// shorter is dropped in favor of the classic lookup path.
+const minSnapshotBody = 64
+
+// payloadSize measures the marshaled payload and pushOptions, the parts of
+// the message that count against pushPayloadBudget (tokens excluded).
+func payloadSize(msg *Message) int {
+	total := envelopeReserve
+	if p, err := json.Marshal(msg.Payload); err == nil {
+		total += len(p)
+	}
+	if msg.PushOptions != nil {
+		if o, err := json.Marshal(msg.PushOptions); err == nil {
+			total += len(o)
+		}
+	}
+	return total
+}
+
+// snapshotData returns the clickAction data map when it carries any snapshot
+// key, or nil when there is nothing to trim.
+func snapshotData(msg *Message) map[string]interface{} {
+	n := msg.Payload.Notification
+	if n == nil || n.ClickAction == nil || n.ClickAction.Data == nil {
+		return nil
+	}
+	for _, key := range snapshotKeys {
+		if _, ok := n.ClickAction.Data[key]; ok {
+			return n.ClickAction.Data
+		}
+	}
+	return nil
+}
+
+// truncateUTF8Bytes cuts s to at most n bytes without splitting a multi-byte
+// rune; the trailing partial rune is dropped.
+func truncateUTF8Bytes(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.ValidString(s[:n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// enforceSnapshotBudget keeps the marshaled message within Huawei's 4KB
+// budget by shrinking snapshot copies, which duplicate content already
+// carried by the notification itself. The ciphertext snapshot is opaque and
+// all-or-nothing: a truncated ciphertext can never decrypt, so it is dropped
+// as a whole. The plaintext body preview degrades gracefully — it only
+// bridges the seconds before the local database lookup completes — so it is
+// truncated to fit, and dropped entirely when even a minimal preview no
+// longer fits. Custom data keys and routing metadata are never touched.
+func enforceSnapshotBudget(msg *Message) {
+	data := snapshotData(msg)
+	if data == nil {
+		return
+	}
+	if payloadSize(msg) <= pushPayloadBudget {
+		return
+	}
+	// Ciphertext first: it cannot be truncated, and it is usually the largest
+	// snapshot member. Plaintext snapshots do not coexist with it, so this
+	// either fixes encrypted pushes or is a no-op for plaintext ones.
+	if _, ok := data["tn_ct"]; ok {
+		delete(data, "tn_ct")
+		delete(data, "tn_iv")
+		return
+	}
+	// Plaintext: shave tn_body iteratively. Escaping makes the encoded length
+	// imprecise (e.g. multi-byte runes and <沧\u003e sequences), so re-measure
+	// after each cut instead of computing a single exact truncation.
+	for i := 0; i < 6; i++ {
+		size := payloadSize(msg)
+		if size <= pushPayloadBudget {
+			return
+		}
+		body, ok := data["tn_body"].(string)
+		if !ok {
+			break
+		}
+		excess := size - pushPayloadBudget
+		newLen := len(body) - excess - 16
+		if newLen < minSnapshotBody {
+			break
+		}
+		data["tn_body"] = truncateUTF8Bytes(body, newLen)
+	}
+	if payloadSize(msg) > pushPayloadBudget {
+		for _, key := range snapshotKeys {
+			delete(data, key)
+		}
+	}
 }
