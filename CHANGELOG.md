@@ -1,8 +1,28 @@
 <a name="unreleased"></a>
 
+## [v0.7.6](https://github.com/wallleap/timelynotify-server/compare/v0.7.5...v0.7.6)
+
+> 2026-12-06
+
+### Documentation
+
+- **mcp:** 更新工具参数、回执与接入流程说明
+- **push:** 记录点击快照的加密占位变化与体积预算降级
+
+### Features
+
+- **mcp:** 完善工具 schema、输入校验与通知删除能力
+- **push:** clickAction data 携带内容快照加速点击详情
+- **push:** 记录分平台推送与删除结果
+
+
 ## [v0.7.5](https://github.com/wallleap/timelynotify-server/compare/v0.7.4...v0.7.5)
 
 > 2026-11-16
+
+### Documentation
+
+- update CHANGELOG for v0.7.5
 
 ### Features
 
