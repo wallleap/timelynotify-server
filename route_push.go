@@ -866,6 +866,21 @@ func pushToHarmony(rid string, deviceInfo *database.DeviceInfo, msg *apns.PushMe
 		instanceID = gotifyService.InstanceID()
 	}
 	dataStr = harmony.MergeNoticeClickTarget(dataStr, clickAction, instanceID, historyID)
+	// Content snapshot for instant client-side detail rendering: prefer the
+	// markdown source (the detail view renders it), falling back to the plain
+	// body. The V3 client truncates or drops the copy when the 4KB payload
+	// budget runs out, so merging here never risks the send itself.
+	snapshotBody := msg.Body
+	snapshotMarkdown := false
+	if md, _ := msg.ExtParams["markdown"].(string); md != "" {
+		snapshotBody = md
+		snapshotMarkdown = true
+	}
+	dataStr = harmony.MergeClickSnapshot(dataStr, &harmony.ClickSnapshot{
+		Title:    title,
+		Body:     snapshotBody,
+		Markdown: snapshotMarkdown,
+	})
 
 	// Huawei exposes one notification.image URL. Bark icon has priority;
 	// Bark image is the fallback when no icon was supplied.
@@ -940,6 +955,15 @@ func pushToHarmony(rid string, deviceInfo *database.DeviceInfo, msg *apns.PushMe
 			encryptedClickData = harmony.MergeClickActionData(encryptedClickData, pushURL)
 		}
 		encryptedClickData = harmony.MergeNoticeClickTarget(encryptedClickData, clickAction, instanceID, historyID)
+		// The opaque ciphertext travels inside clickAction data when it fits:
+		// the client decrypts locally on click and renders the detail without
+		// waiting for a history sync. Oversize ciphertext is dropped whole by
+		// the V3 budget enforcement, falling back to the classic fetch path.
+		iv, _ := msg.ExtParams["iv"].(string)
+		encryptedClickData = harmony.MergeClickSnapshot(encryptedClickData, &harmony.ClickSnapshot{
+			Ciphertext: ciphertext,
+			IV:         iv,
+		})
 		logger.Infof("[Push] rid=%s HarmonyOS encrypted placeholder push: device_key=%s token=%s notifyId=%d",
 			rid, logging.MaskMiddle(msg.DeviceKey), logging.MaskMiddle(deviceInfo.Token), notifyId)
 		_, hmsCode, err := pushHarmony(
