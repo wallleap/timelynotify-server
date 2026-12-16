@@ -31,7 +31,7 @@ Sends a notification. Passing the same integer `id` again overwrites the visible
 | `level`         | enum      | no                                            | `critical`, `active`, `timeSensitive`, or `passive`. HarmonyOS `passive` is stored for client sync instead of invoking Huawei Push Kit. |
 | `volume`        | integer   | no                                            | Critical notification volume, 0-10, default 5. |
 | `badge`         | integer   | no                                            | App icon badge number. |
-| `call`          | string    | no                                            | `1` repeats the ringtone. |
+| `call`          | string    | no                                            | `1` repeats the ringtone for 30s. HarmonyOS maps it to `soundDuration=30` (requires `sound`); an explicit positive `soundDuration` wins. |
 | `sound`         | string    | no                                            | Sound name. |
 | `soundDuration` | integer   | no                                            | HarmonyOS ringtone duration in seconds, 1-60; requires `sound`. |
 | `icon`          | string    | no                                            | Icon URL. |

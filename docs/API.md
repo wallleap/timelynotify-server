@@ -301,7 +301,7 @@ V2 请求体 / V1 query+form 共用的推送字段（小写键名），按 Bark 
 | ------ | ------- | ------------------------------------------------------------ | ------------------------------------------------------------ |
 | level  | string  | 推送级别：`active`（默认，立即亮屏显示）/`timeSensitive`（时效性通知，专注模式下也能显示）/`passive`（仅加入通知列表，不亮屏提醒）/`critical`（重要警告，静音模式下也响铃）；`critical` 需在 App 内授权「重要警告」，未授权时降级为普通通知，铃声音量由 `volume` 控制。需 iOS 15+ | `active` 正常发送；`passive` 不调用华为 Push V3，只写服务端历史，待客户端同步；`timeSensitive`、`critical` 暂降级为普通 `active` 通知，不具备特殊提醒权益。历史中保留原始 `level` |
 | volume | string  | 重要警告（`level=critical`）的通知音量，取值范围 0-10，不传默认 5；只在重要警告时生效，普通推送的音量由系统控制，不受这个参数影响 | -        |
-| call   | string  | 传 `"1"` 时把通知铃声循环播放 30 秒（默认只响一次），用于强提醒场景；配合 `sound` 指定铃声，与 `level=critical` 一起用时可用 `volume` 调整音量 | -                                                            |
+| call   | string  | 传 `"1"` 时把通知铃声循环播放 30 秒（默认只响一次），用于强提醒场景；配合 `sound` 指定铃声，与 `level=critical` 一起用时可用 `volume` 调整音量 | 真值时映射为 `soundDuration=30`，即铃声循环播放 30 秒；需同时传 `sound`，未传 `sound` 时忽略；显式传入正的 `soundDuration` 时以显式值为准 |
 | sound  | string  | 推送使用的铃声名称，例如 `minuet`（自动补 `.caf` 后缀）；App 内置铃声和自己导入的铃声都可用，导入铃声需 `.caf` 格式、不超过 30 秒，在 App 内铃声设置导入；不传时使用 App 设置里的默认铃声，名称不存在时回退默认提示音；内置铃声列表见 [Bark Sounds](https://github.com/Finb/Bark/tree/master/Sounds) | 铃声名与 Bark 一致，自动补 `.mp3` 后缀 |
 
 #### 复制与跳转
@@ -757,7 +757,7 @@ MCP 客户端会自动执行生命周期。手工调试时不能直接发送 `to
 | level           | enum      | 否                               | `critical`/`active`/`timeSensitive`/`passive`；鸿蒙 `passive` 只写历史供客户端同步 |
 | volume          | integer   | 否                               | critical 通知音量，0-10，默认 5                     |
 | badge           | integer   | 否                               | App 图标角标数                                     |
-| call            | string    | 否                               | `1` 时铃声持续 30 秒                                |
+| call            | string    | 否                               | `1` 时铃声持续 30 秒；鸿蒙映射为 `soundDuration=30`（需配合 `sound`，显式正数 `soundDuration` 优先） |
 | sound           | string    | 否                               | 铃声名（iOS 自动补 `.caf`，鸿蒙自动补 `.mp3`）               |
 | soundDuration   | integer   | 否                               | 鸿蒙通知铃声时长（秒），1-60，需配合 `sound` 使用               |
 | icon            | string    | 否                               | 图标 URL                                        |

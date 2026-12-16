@@ -394,6 +394,18 @@ func isTruthyFlag(v interface{}) bool {
 	}
 }
 
+// lookupExtrasFold returns the first value whose key matches name
+// case-insensitively. Most V1 query/form keys are lowercased by push(), but
+// V2 JSON object keys keep their original casing.
+func lookupExtrasFold(values map[string]interface{}, name string) (interface{}, bool) {
+	for key, value := range values {
+		if strings.EqualFold(key, name) {
+			return value, true
+		}
+	}
+	return nil, false
+}
+
 // toInboxStrings coerces a V2 JSON array ([]interface{}), a V1 JSON-encoded
 // string (`'["a","b"]'`), or a plain V1 string into the []string form the
 // HarmonyOS V3 client expects for notification.inboxContent. Empty arrays and
@@ -897,6 +909,17 @@ func pushToHarmony(rid string, deviceInfo *database.DeviceInfo, msg *apns.PushMe
 	var soundDuration int
 	if v, ok := msg.ExtParams["soundduration"]; ok {
 		soundDuration, _ = toInt(numberToString(v))
+	}
+	// Bark `call=1` loops the ringtone for 30 seconds on iOS. HarmonyOS V3
+	// has no dedicated flag, but `soundDuration` produces the same looping
+	// effect, so map a truthy `call` to 30 seconds when no positive explicit
+	// soundDuration was supplied (an explicit value always wins).
+	// soundDuration is ignored without a custom `sound`, so only map when a
+	// sound name is present.
+	if soundStr != "" && soundDuration <= 0 {
+		if call, ok := lookupExtrasFold(msg.ExtParams, "call"); ok && isTruthyFlag(call) {
+			soundDuration = 30
+		}
 	}
 
 	// Bark `foregroundShow` controls the V3 notification.foregroundShow

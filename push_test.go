@@ -646,6 +646,84 @@ func TestHarmonySoundParams(t *testing.T) {
 	}
 }
 
+// TestHarmonyCallMapsToSoundDuration verifies that the Bark `call` flag maps
+// to the HarmonyOS V3 soundDuration (a 30-second ringtone loop). The mapping
+// only applies when a custom `sound` is supplied and no positive
+// soundDuration was passed explicitly (explicit duration always wins).
+func TestHarmonyCallMapsToSoundDuration(t *testing.T) {
+	registerHarmonyUnderTestKey(t, "harmony-call-token")
+	overridePushAPNs(t, func(*apns.PushMessage) (int, error) { return 200, nil })
+
+	var gotSound string
+	var gotDuration int
+	overridePushHarmony(t, func(_ []string, _, _, _, _ string, _ int, _ *int, sound string, soundDuration int, _ int, _ []string, _ int) (int, int, error) {
+		gotSound, gotDuration = sound, soundDuration
+		return 200, 0, nil
+	})
+
+	cases := []struct {
+		name         string
+		request      string
+		wantSound    string
+		wantDuration int
+	}{
+		{
+			name:         "call loops 30s",
+			request:      `{"device_key":"` + key + `","body":"hi","sound":"minuet","call":"1"}`,
+			wantSound:    "minuet",
+			wantDuration: 30,
+		},
+		{
+			name:         "call accepts JSON bool",
+			request:      `{"device_key":"` + key + `","body":"hi","sound":"minuet","call":true}`,
+			wantSound:    "minuet",
+			wantDuration: 30,
+		},
+		{
+			name:         "explicit soundDuration wins",
+			request:      `{"device_key":"` + key + `","body":"hi","sound":"minuet","call":"1","soundDuration":10}`,
+			wantSound:    "minuet",
+			wantDuration: 10,
+		},
+		{
+			name:         "call without sound is ignored",
+			request:      `{"device_key":"` + key + `","body":"hi","call":"1"}`,
+			wantSound:    "",
+			wantDuration: 0,
+		},
+		{
+			name:         "call=0 does not loop",
+			request:      `{"device_key":"` + key + `","body":"hi","sound":"minuet","call":"0"}`,
+			wantSound:    "minuet",
+			wantDuration: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotSound, gotDuration = "", 0
+			res := doPush(t, "POST", "/push", tc.request, true)
+			if res.StatusCode != 200 {
+				t.Fatalf("push should succeed, got %d", res.StatusCode)
+			}
+			if gotSound != tc.wantSound || gotDuration != tc.wantDuration {
+				t.Fatalf("got sound=%q duration=%d, want sound=%q duration=%d",
+					gotSound, gotDuration, tc.wantSound, tc.wantDuration)
+			}
+		})
+	}
+
+	// V1 query form: `call=1` arrives as a string alongside the sound name.
+	gotSound, gotDuration = "", 0
+	res := doPush(t, "GET", "/"+key+"/hi?sound=alarm&call=1", "", false)
+	if res.StatusCode != 200 {
+		t.Fatalf("V1 push with call should succeed, got %d", res.StatusCode)
+	}
+	if gotSound != "alarm" || gotDuration != 30 {
+		t.Fatalf("V1 call: got sound=%q duration=%d, want sound=%q duration=30", gotSound, gotDuration, "alarm")
+	}
+}
+
 // TestPushUnregisteredDevice covers the unknown-device path: when the
 // device_key is not registered the push must be rejected before APNs.
 func TestPushUnregisteredDevice(t *testing.T) {
