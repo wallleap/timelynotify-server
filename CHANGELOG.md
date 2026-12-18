@@ -1,11 +1,21 @@
 <a name="unreleased"></a>
 
+## [v0.7.7](https://github.com/wallleap/timelynotify-server/compare/v0.7.6...v0.7.7)
+
+> 2026-12-16
+
+### Features
+
+- **push:** 支持鸿蒙通知循环响铃
+
+
 ## [v0.7.6](https://github.com/wallleap/timelynotify-server/compare/v0.7.5...v0.7.6)
 
 > 2026-12-06
 
 ### Documentation
 
+- update CHANGELOG for v0.7.6
 - **mcp:** 更新工具参数、回执与接入流程说明
 - **push:** 记录点击快照的加密占位变化与体积预算降级
 
